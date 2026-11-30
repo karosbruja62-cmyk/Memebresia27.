@@ -630,6 +630,10 @@ def leer_filas(nombre_archivo, datos):
     if not tabla:
         return [], ["El archivo está vacío."]
     enc = [str(c or "").strip().lower() for c in tabla[0]]
+    if not any("vencimiento" in h or h.startswith("id") for h in enc):
+        # Sin encabezado (mensaje pegado en partes): orden pago, vencimiento, nombre, ID
+        tabla = [["último pago", "fecha de vencimiento", "nombre de usuario", "id del usuario"]] + tabla
+        enc = tabla[0]
 
     def col(*claves):
         for i, h in enumerate(enc):
@@ -668,22 +672,28 @@ def _a_utc(d, fin_dia):
 @solo_admin
 async def importar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
-    if not msg.document:
+    texto = msg.caption or msg.text or ""
+    primera, _, cuerpo = texto.partition("\n")
+    if not msg.document and not cuerpo.strip():
         await msg.reply_text(
-            "Envíame el archivo Excel (.xlsx) o CSV y escribe en el pie del archivo:\n"
-            "/importar [#alias]\nColumnas: Último pago, Fecha de vencimiento, "
-            "Nombre de usuario, ID del usuario."
+            "Envíame el archivo Excel (.xlsx) o CSV con /importar [#alias] en el pie, "
+            "o pega las filas copiadas de Excel debajo de /importar [#alias] "
+            "(máximo ~70 filas por mensaje; si son más, varios mensajes).\n"
+            "Columnas: Último pago, Fecha de vencimiento, Nombre de usuario, ID del usuario."
         )
         return
-    alias, _ = separar_alias((msg.caption or "").split()[1:])
+    alias, _ = separar_alias(primera.split()[1:])
     canal, err = elegir_canal(alias)
     if err:
         await msg.reply_text(err)
         return
-    f = await msg.document.get_file()
-    datos = bytes(await f.download_as_bytearray())
+    if msg.document:
+        f = await msg.document.get_file()
+        datos, nombre_archivo = bytes(await f.download_as_bytearray()), msg.document.file_name or ""
+    else:
+        datos, nombre_archivo = cuerpo.encode(), "pegado.tsv"
     try:
-        filas, errores = leer_filas(msg.document.file_name or "", datos)
+        filas, errores = leer_filas(nombre_archivo, datos)
     except Exception as e:
         log.exception("Error leyendo el archivo")
         await msg.reply_text(f"No pude leer el archivo: {e}")
