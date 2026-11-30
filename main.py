@@ -1197,30 +1197,23 @@ async def decidir_pago(update: Update, context: ContextTypes.DEFAULT_TYPE):
             deshacer()
             await q.answer("El canal de este pago ya no está disponible.", show_alert=True)
             return
+        codigo = nuevo_codigo()
         try:
-            vence = registrar(uid, canal["chat_id"], p["nombre"], DIAS_MEMBRESIA)
+            run(
+                "INSERT INTO llaves (codigo, segundos, creada, chat_id) VALUES (?, ?, ?, ?)",
+                (codigo, DIAS_MEMBRESIA * 86400, iso(ahora()), canal["chat_id"]),
+            )
         except Exception:
-            log.exception("Error activando la membresía del pago %s", pago_id)
+            log.exception("Error creando la llave del pago %s", pago_id)
             deshacer()
-            await q.answer("Error al activar la membresía. Intenta de nuevo.", show_alert=True)
+            await q.answer("Error al crear la llave. Intenta de nuevo.", show_alert=True)
             return
-        log.info("Pago %s aprobado por %s: %s en %s", pago_id, admin.id, uid, canal["alias"])
+        log.info("Pago %s aprobado por %s: llave %s para %s en %s", pago_id, admin.id, codigo, uid, canal["alias"])
         texto = (
-            f"✅ Tu pago fue aprobado. Tu membresía de {canal['titulo'] or canal['alias']} "
-            f"está activa hasta el {fecha_local(vence)}."
+            f"✅ Tu pago fue aprobado. Tu llave para {canal['titulo'] or canal['alias']} "
+            f"({DIAS_MEMBRESIA} días):\n\n{codigo}\n\n"
+            f"Canjéala con: /canjear {codigo}"
         )
-        if await ya_esta_en_canal(context, uid, canal["chat_id"]):
-            texto += "\nYa estás dentro del canal."
-        else:
-            try:
-                url = await crear_enlace(context, canal["chat_id"])
-                texto += (
-                    f"\n\nEntra aquí (sirve una sola vez y vence en {VIGENCIA_ENLACE // 60} min):"
-                    f"\n{url}\nSi vence, pide otro con /enlace."
-                )
-            except TelegramError as e:
-                log.error("No pude crear el enlace del pago %s: %s", pago_id, e)
-                texto += "\nNo pude generar el enlace, escribe /enlace en un momento."
         etiqueta_dec = "✅ Aprobado"
     else:
         log.info("Pago %s rechazado por %s", pago_id, admin.id)
