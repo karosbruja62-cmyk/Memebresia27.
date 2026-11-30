@@ -25,6 +25,7 @@ Variables de entorno:
                       (usa 0 si vendes el acceso solo con llaves)
 """
 
+import html
 import logging
 import math
 import os
@@ -48,6 +49,8 @@ from telegram.ext import (
     ChatMemberHandler,
     CommandHandler,
     ContextTypes,
+    MessageHandler,
+    filters,
 )
 
 logging.basicConfig(
@@ -427,6 +430,7 @@ COMANDOS_USUARIO = [
     ("enlace", "Pedir un nuevo enlace de entrada a tu canal"),
     ("miid", "Ver tu ID de Telegram"),
 ]
+COMANDO_PAGO_USUARIO = [("pago", "Enviar tu comprobante de pago")]  # solo menú de usuarios
 COMANDOS_ADMIN = COMANDOS_USUARIO + [
     ("ayuda", "Lista de comandos de administrador"),
     ("canales", "Ver los canales que administra el bot (#alias)"),
@@ -448,7 +452,7 @@ COMANDOS_ADMIN = COMANDOS_USUARIO + [
 async def post_init(app: Application):
     try:
         await app.bot.set_my_commands(
-            [BotCommand(c, d[:256]) for c, d in COMANDOS_USUARIO],
+            [BotCommand(c, d[:256]) for c, d in COMANDOS_USUARIO + COMANDO_PAGO_USUARIO],
             scope=BotCommandScopeDefault(),
         )
         for adm in ADMIN_IDS:
@@ -573,7 +577,7 @@ async def agregar(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 @solo_admin
-async def pago(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def pago_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     alias, a = separar_alias(context.args)
     uid = uid_arg(a)
     if uid is None:
@@ -998,6 +1002,256 @@ async def enlace_boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.message.reply_text("No tienes una membresía activa en ese canal.")
 
 
+# ---------- Comprobantes de pago (aprobación por admin) ----------
+def init_pagos():
+    pk = "BIGSERIAL PRIMARY KEY" if DATABASE_URL else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    run(
+        f"""
+        CREATE TABLE IF NOT EXISTS pagos (
+            id {pk},
+            user_id BIGINT NOT NULL,
+            username TEXT,
+            nombre TEXT,
+            file_id TEXT NOT NULL,
+            chat_id BIGINT,
+            fecha TEXT NOT NULL,
+            estado TEXT NOT NULL DEFAULT 'pendiente',
+            admin_que_decidio TEXT,
+            fecha_decision TEXT
+        )
+        """
+    )
+    # Mensaje enviado a cada admin, para actualizarlos todos al decidir
+    run(
+        """
+        CREATE TABLE IF NOT EXISTS pagos_mensajes (
+            pago_id BIGINT NOT NULL,
+            admin_id BIGINT NOT NULL,
+            message_id BIGINT NOT NULL,
+            PRIMARY KEY (pago_id, admin_id)
+        )
+        """
+    )
+
+
+def fecha_seg(iso_s):
+    return parse(iso_s).astimezone(LOCAL_TZ).strftime("%d/%m/%Y %H:%M:%S")
+
+
+def texto_pago(p, canal=None):
+    esc = html.escape
+    user_txt = f"@{esc(p['username'])}" if p["username"] else "@Sin username"
+    lineas = [
+        "🔔 <b>Nuevo comprobante de pago</b>",
+        "",
+        f"👤 Usuario: {esc(p['nombre'] or '-')}",
+        f"📛 Username: {user_txt}",
+        f"🆔 ID: <a href=\"tg://user?id={p['user_id']}\">{p['user_id']}</a>",
+        f"📅 Fecha: {fecha_seg(p['fecha'])}",
+    ]
+    if canal and len(canales_activos()) > 1:
+        lineas.append(f"📺 Canal: #{esc(canal['alias'])}")
+    lineas += [
+        "📸 Comprobante: Enviado",
+        "",
+        "💡 Acción requerida: Revisa el comprobante y decide si aprobar o rechazar.",
+    ]
+    return "\n".join(lineas)
+
+
+async def pago(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: igual que antes (/pago ID [Nombre] [#alias]). Usuario: inicia el envío del comprobante."""
+    user = update.effective_user
+    if user and user.id in ADMIN_IDS:
+        return await pago_admin(update, context)
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Escríbeme por privado para enviar tu comprobante.")
+        return
+    alias, _ = separar_alias(context.args)
+    activos = canales_activos()
+    if not activos:
+        await update.message.reply_text("Por ahora no hay canales disponibles. Avisa al administrador.")
+        return
+    if alias or len(activos) == 1:
+        canal, err = elegir_canal(alias)
+        if err:
+            await update.message.reply_text("Ese canal no existe. Usa /pago sin alias para elegir.")
+            return
+        await pedir_comprobante(update.message, context, canal)
+        return
+    botones = [
+        [InlineKeyboardButton(c["titulo"] or f"#{c['alias']}", callback_data=f"pagocanal_{c['chat_id']}")]
+        for c in activos
+    ]
+    await update.message.reply_text(
+        "¿Para qué canal es tu pago?", reply_markup=InlineKeyboardMarkup(botones)
+    )
+
+
+async def pedir_comprobante(message, context, canal):
+    context.user_data["pago_canal"] = canal["chat_id"]
+    await message.reply_text(
+        f"Envía ahora la foto del comprobante de pago (Nequi) para {canal['titulo'] or '#' + canal['alias']}."
+    )
+
+
+async def pago_canal_boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    canal = canal_activo(int(q.data.split("_", 1)[1]))
+    if not canal:
+        await q.message.reply_text("Ese canal ya no está disponible.")
+        return
+    await pedir_comprobante(q.message, context, canal)
+
+
+async def recibir_comprobante(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or user.id in ADMIN_IDS:
+        return
+    chat_id = context.user_data.get("pago_canal")
+    if chat_id is None:
+        await update.message.reply_text("Para enviar un comprobante usa primero /pago.")
+        return
+    canal = canal_activo(chat_id)
+    if not canal:
+        context.user_data.pop("pago_canal", None)
+        await update.message.reply_text("Ese canal ya no está disponible. Usa /pago de nuevo.")
+        return
+
+    file_id = update.message.photo[-1].file_id
+    fila = run(
+        "INSERT INTO pagos (user_id, username, nombre, file_id, chat_id, fecha, estado) "
+        "VALUES (?, ?, ?, ?, ?, ?, 'pendiente') RETURNING id",
+        (user.id, user.username, user.full_name, file_id, chat_id, iso(ahora())),
+        "one",
+    )
+    pago_id = fila["id"]
+    await update.message.reply_text("Comprobante recibido, en revisión")
+
+    p = run("SELECT * FROM pagos WHERE id = ?", (pago_id,), "one")
+    teclado = InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("✅ Aprobar", callback_data=f"aprobar_{pago_id}"),
+            InlineKeyboardButton("❌ Rechazar", callback_data=f"rechazar_{pago_id}"),
+        ]]
+    )
+    enviados = 0
+    for adm in ADMIN_IDS:
+        try:
+            m = await context.bot.send_photo(
+                adm, file_id, caption=texto_pago(p, canal), parse_mode="HTML", reply_markup=teclado
+            )
+            run(
+                "INSERT INTO pagos_mensajes (pago_id, admin_id, message_id) VALUES (?, ?, ?)",
+                (pago_id, adm, m.message_id),
+            )
+            enviados += 1
+        except TelegramError as e:
+            log.warning("No pude enviar el comprobante %s al admin %s: %s", pago_id, adm, e)
+    log.info("Comprobante %s de %s enviado a %s admin(s)", pago_id, user.id, enviados)
+    if not enviados:
+        await update.message.reply_text(
+            "No pude avisar a los administradores. Contáctalos directamente."
+        )
+
+
+async def decidir_pago(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    admin = q.from_user
+    if admin.id not in ADMIN_IDS:
+        await q.answer("No tienes permiso.", show_alert=True)
+        return
+    accion, pid = q.data.split("_", 1)
+    pago_id = int(pid)
+    p = run("SELECT * FROM pagos WHERE id = ?", (pago_id,), "one")
+    if not p:
+        await q.answer("Pago no encontrado.", show_alert=True)
+        return
+
+    nuevo = "aprobado" if accion == "aprobar" else "rechazado"
+    ahora_iso = iso(ahora())
+    # Decisión atómica: solo una persona la consigue, aunque pulsen a la vez
+    ganado = run(
+        "UPDATE pagos SET estado = ?, admin_que_decidio = ?, fecha_decision = ? "
+        "WHERE id = ? AND estado = 'pendiente' RETURNING id",
+        (nuevo, f"{admin.full_name} ({admin.id})", ahora_iso, pago_id),
+        "one",
+    )
+    if not ganado:
+        await q.answer("Este pago ya fue procesado.", show_alert=True)
+        return
+
+    def deshacer():
+        run(
+            "UPDATE pagos SET estado = 'pendiente', admin_que_decidio = NULL, "
+            "fecha_decision = NULL WHERE id = ?",
+            (pago_id,),
+        )
+
+    uid = p["user_id"]
+    canal = canal_activo(p["chat_id"]) if p["chat_id"] is not None else None
+    avisado = True
+    if nuevo == "aprobado":
+        if not canal:
+            deshacer()
+            await q.answer("El canal de este pago ya no está disponible.", show_alert=True)
+            return
+        try:
+            vence = registrar(uid, canal["chat_id"], p["nombre"], DIAS_MEMBRESIA)
+        except Exception:
+            log.exception("Error activando la membresía del pago %s", pago_id)
+            deshacer()
+            await q.answer("Error al activar la membresía. Intenta de nuevo.", show_alert=True)
+            return
+        log.info("Pago %s aprobado por %s: %s en %s", pago_id, admin.id, uid, canal["alias"])
+        texto = (
+            f"✅ Tu pago fue aprobado. Tu membresía de {canal['titulo'] or canal['alias']} "
+            f"está activa hasta el {fecha_local(vence)}."
+        )
+        if await ya_esta_en_canal(context, uid, canal["chat_id"]):
+            texto += "\nYa estás dentro del canal."
+        else:
+            try:
+                url = await crear_enlace(context, canal["chat_id"])
+                texto += (
+                    f"\n\nEntra aquí (sirve una sola vez y vence en {VIGENCIA_ENLACE // 60} min):"
+                    f"\n{url}\nSi vence, pide otro con /enlace."
+                )
+            except TelegramError as e:
+                log.error("No pude crear el enlace del pago %s: %s", pago_id, e)
+                texto += "\nNo pude generar el enlace, escribe /enlace en un momento."
+        etiqueta_dec = "✅ Aprobado"
+    else:
+        log.info("Pago %s rechazado por %s", pago_id, admin.id)
+        texto = (
+            "❌ Tu comprobante fue rechazado. Puedes volver a intentarlo con /pago "
+            "enviando un comprobante válido."
+        )
+        etiqueta_dec = "❌ Rechazado"
+
+    try:
+        await context.bot.send_message(uid, texto)
+    except TelegramError as e:
+        avisado = False
+        log.warning("No pude avisar al usuario %s del pago %s: %s", uid, pago_id, e)
+
+    resultado = f"{etiqueta_dec} por {html.escape(admin.full_name)} el {fecha_seg(ahora_iso)}"
+    if not avisado:
+        resultado += "\n⚠️ No pude avisar al usuario (¿bloqueó el bot?)."
+    caption = texto_pago(p, canal) + "\n\n" + resultado
+    destinos = run("SELECT admin_id, message_id FROM pagos_mensajes WHERE pago_id = ?", (pago_id,), "all")
+    for d in destinos:
+        try:
+            await context.bot.edit_message_caption(
+                chat_id=d["admin_id"], message_id=d["message_id"],
+                caption=caption, parse_mode="HTML", reply_markup=None,
+            )
+        except TelegramError as e:
+            log.warning("No pude editar el mensaje del pago %s al admin %s: %s", pago_id, d["admin_id"], e)
+    await q.answer("Aprobado" if nuevo == "aprobado" else "Rechazado")
+
+
 # ---------- Entrada de nuevos miembros ----------
 async def nuevo_miembro(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cm = update.chat_member
@@ -1133,6 +1387,7 @@ async def error_handler(update, context: ContextTypes.DEFAULT_TYPE):
 
 def main():
     init_db()
+    init_pagos()
     builder = Application.builder().token(TOKEN).post_init(post_init)
     if TELEGRAM_API_PROXY:
         builder = builder.base_url(TELEGRAM_API_PROXY + "/bot")
@@ -1150,6 +1405,9 @@ def main():
         app.add_handler(CommandHandler(nombre, fn))
     app.add_handler(CallbackQueryHandler(llave_boton, pattern=r"^llave:"))
     app.add_handler(CallbackQueryHandler(enlace_boton, pattern=r"^enl:"))
+    app.add_handler(CallbackQueryHandler(pago_canal_boton, pattern=r"^pagocanal_-?\d+$"))
+    app.add_handler(CallbackQueryHandler(decidir_pago, pattern=r"^(aprobar|rechazar)_\d+$"))
+    app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, recibir_comprobante))
     app.add_handler(ChatMemberHandler(nuevo_miembro, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(canal_cambio, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_error_handler(error_handler)
