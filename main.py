@@ -25,7 +25,9 @@ Variables de entorno:
                       (usa 0 si vendes el acceso solo con llaves)
 """
 
+import csv
 import html
+import io
 import logging
 import math
 import os
@@ -440,6 +442,7 @@ COMANDOS_ADMIN = COMANDOS_USUARIO + [
     ("llaves", "Ver llaves disponibles y usadas, con su canal"),
     ("revocar", "/revocar CODIGO: anular una llave sin usar"),
     ("pago", "/pago ID [Nombre] [#alias]: renovar con los días por defecto"),
+    ("importar", "Envía un Excel/CSV con el pie /importar [#alias]: cargar miembros"),
     ("agregar", "/agregar ID DIAS [Nombre] [#alias]: registrar o sumar días"),
     ("estado", "/estado ID [#alias]: días restantes de un usuario"),
     ("lista", "[#alias]: miembros activos"),
@@ -594,6 +597,165 @@ async def pago_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Pago registrado en #{canal['alias']}. Activa hasta {fecha_local(vence)} "
         f"({DIAS_MEMBRESIA} días)."
     )
+
+
+# ---------- Importar miembros desde Excel/CSV ----------
+def _fecha(v):
+    """Celda (texto dd/mm/aaaa, aaaa-mm-dd o fecha de Excel) -> date, o None."""
+    if hasattr(v, "date") and callable(v.date):
+        return v.date()
+    t = str(v or "").strip()[:10]
+    for f in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(t, f).date()
+        except ValueError:
+            pass
+    return None
+
+
+def leer_filas(nombre_archivo, datos):
+    """Devuelve (filas, errores). fila = (user_id, nombre, ultimo_pago, vence)."""
+    if nombre_archivo.lower().endswith((".xlsx", ".xlsm")):
+        from openpyxl import load_workbook
+
+        ws = load_workbook(io.BytesIO(datos), read_only=True, data_only=True).active
+        tabla = [list(r) for r in ws.iter_rows(values_only=True)]
+    else:
+        texto = datos.decode("utf-8-sig", errors="replace")
+        delim = "\t" if texto.count("\t") >= texto.count(",") else (
+            ";" if texto.count(";") > texto.count(",") else ","
+        )
+        tabla = list(csv.reader(io.StringIO(texto), delimiter=delim))
+    tabla = [r for r in tabla if any(str(c or "").strip() for c in r)]
+    if not tabla:
+        return [], ["El archivo está vacío."]
+    enc = [str(c or "").strip().lower() for c in tabla[0]]
+
+    def col(*claves):
+        for i, h in enumerate(enc):
+            if any(k in h for k in claves):
+                return i
+        return None
+
+    i_id, i_venc = col("id"), col("vencimiento", "vence")
+    i_pago, i_nom = col("pago"), col("nombre")
+    if i_id is None or i_venc is None:
+        return [], ["No encuentro las columnas 'ID del usuario' y 'Fecha de vencimiento'."]
+    filas, errores = [], []
+    for n, r in enumerate(tabla[1:], start=2):
+        g = lambda i: r[i] if i is not None and i < len(r) else None
+        try:
+            uid = int(float(str(g(i_id)).strip()))
+        except ValueError:
+            errores.append(f"Fila {n}: ID inválido ({g(i_id)!r})")
+            continue
+        vence = _fecha(g(i_venc))
+        if not vence:
+            errores.append(f"Fila {n}: fecha de vencimiento inválida ({g(i_venc)!r})")
+            continue
+        pago_ = _fecha(g(i_pago)) or (vence - timedelta(days=DIAS_MEMBRESIA))
+        filas.append((uid, (str(g(i_nom) or "").strip() or None), pago_, vence))
+    return filas, errores
+
+
+def _a_utc(d, fin_dia):
+    """Fecha local -> instante UTC. El vencimiento vale hasta el final de ese día."""
+    hora = (23, 59, 59) if fin_dia else (0, 0, 0)
+    local = datetime(d.year, d.month, d.day, *hora, tzinfo=LOCAL_TZ)
+    return local.astimezone(timezone.utc)
+
+
+@solo_admin
+async def importar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    if not msg.document:
+        await msg.reply_text(
+            "Envíame el archivo Excel (.xlsx) o CSV y escribe en el pie del archivo:\n"
+            "/importar [#alias]\nColumnas: Último pago, Fecha de vencimiento, "
+            "Nombre de usuario, ID del usuario."
+        )
+        return
+    alias, _ = separar_alias((msg.caption or "").split()[1:])
+    canal, err = elegir_canal(alias)
+    if err:
+        await msg.reply_text(err)
+        return
+    f = await msg.document.get_file()
+    datos = bytes(await f.download_as_bytearray())
+    try:
+        filas, errores = leer_filas(msg.document.file_name or "", datos)
+    except Exception as e:
+        log.exception("Error leyendo el archivo")
+        await msg.reply_text(f"No pude leer el archivo: {e}")
+        return
+    if not filas:
+        await msg.reply_text("No encontré filas válidas.\n" + "\n".join(errores[:10]))
+        return
+    existentes = {
+        r["user_id"]
+        for r in run(
+            "SELECT user_id FROM membresias WHERE chat_id = ?", (canal["chat_id"],), "all"
+        )
+    }
+    nuevos = sum(1 for r in filas if r[0] not in existentes)
+    ya_vencidos = sum(1 for r in filas if _a_utc(r[3], True) <= ahora())
+    clave = secrets.token_hex(4)
+    context.bot_data.setdefault("importaciones", {})[clave] = (canal["chat_id"], filas)
+    txt = (
+        f"Importación a #{canal['alias']}: {len(filas)} filas válidas "
+        f"({nuevos} nuevas, {len(filas) - nuevos} ya existen)."
+    )
+    if ya_vencidos:
+        txt += f"\n{ya_vencidos} ya están vencidas y se expulsarían en el próximo minuto."
+    if errores:
+        txt += f"\n{len(errores)} filas con error, se omiten:\n" + "\n".join(errores[:8])
+    txt += "\nLos que ya existen solo se actualizan si el archivo trae un vencimiento más tardío."
+    await msg.reply_text(
+        txt,
+        reply_markup=InlineKeyboardMarkup(
+            [[
+                InlineKeyboardButton("Confirmar", callback_data=f"imp:s:{clave}"),
+                InlineKeyboardButton("Cancelar", callback_data=f"imp:n:{clave}"),
+            ]]
+        ),
+    )
+
+
+async def importar_boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if q.from_user.id not in ADMIN_IDS:
+        await q.answer("Sin permiso.", show_alert=True)
+        return
+    _, ok, clave = q.data.split(":")
+    datos = context.bot_data.get("importaciones", {}).pop(clave, None)
+    await q.answer()
+    if not datos:
+        await q.edit_message_text("Esta importación ya no está disponible. Envía el archivo de nuevo.")
+        return
+    if ok != "s":
+        await q.edit_message_text("Importación cancelada.")
+        return
+    chat_id, filas = datos
+    n = 0
+    for uid, nombre, pago_, vence in filas:
+        run(
+            """
+            INSERT INTO membresias (user_id, chat_id, nombre, ultimo_pago, vence, recordatorios, estado)
+            VALUES (?, ?, ?, ?, ?, '', 'activo')
+            ON CONFLICT (user_id, chat_id) DO UPDATE SET
+                nombre = COALESCE(EXCLUDED.nombre, membresias.nombre),
+                ultimo_pago = EXCLUDED.ultimo_pago,
+                vence = EXCLUDED.vence,
+                recordatorios = '',
+                estado = 'activo',
+                expulsado_en = NULL
+            WHERE EXCLUDED.vence > membresias.vence
+            """,
+            (uid, chat_id, nombre, iso(_a_utc(pago_, False)), iso(_a_utc(vence, True))),
+        )
+        n += 1
+    log.info("Importadas %s membresías en %s", n, chat_id)
+    await q.edit_message_text(f"Importación lista: {n} filas procesadas.")
 
 
 SQL_MEMB = (
@@ -1400,11 +1562,15 @@ def main():
         ("agregar", agregar), ("pago", pago), ("estado", estado), ("lista", lista),
         ("usuarios", usuarios), ("vencer", vencer), ("quitar", quitar),
         ("llave", llave), ("llaves", llaves), ("revocar", revocar),
-        ("canjear", canjear), ("enlace", enlace),
+        ("canjear", canjear), ("enlace", enlace), ("importar", importar),
     ]:
         app.add_handler(CommandHandler(nombre, fn))
     app.add_handler(CallbackQueryHandler(llave_boton, pattern=r"^llave:"))
     app.add_handler(CallbackQueryHandler(enlace_boton, pattern=r"^enl:"))
+    app.add_handler(CallbackQueryHandler(importar_boton, pattern=r"^imp:"))
+    app.add_handler(
+        MessageHandler(filters.Document.ALL & filters.CaptionRegex(r"^/importar"), importar)
+    )
     app.add_handler(CallbackQueryHandler(pago_canal_boton, pattern=r"^pagocanal_-?\d+$"))
     app.add_handler(CallbackQueryHandler(decidir_pago, pattern=r"^(aprobar|rechazar)_\d+$"))
     app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, recibir_comprobante))
