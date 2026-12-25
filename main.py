@@ -23,11 +23,24 @@ Variables de entorno:
     TZ_OFFSET         diferencia horaria para mostrar fechas   (def. -5)
     AUTO_REGISTRO     1 registra a quien entra, 0 no           (def. 1)
     TELEGRAM_API_PROXY URL de un proxy hacia api.telegram.org  (opcional)
+    VIGENCIA_ENLACE_DIAS días que dura un enlace de ingreso    (def. 7)
+    BOT_ATENCION_USUARIO @usuario del bot de atención          (opcional)
+    REVISION_PAGOS    cada cuántos segundos busca comprobantes
+                      nuevos del bot de atención               (def. 5)
+
+Integración con el bot de atención (misma base de datos):
+- El bot de atención guarda cada comprobante en `pagos` con origen = 'atencion',
+  el plan elegido (plan_dias), el método, el monto, la moneda y la foto (bytes).
+- Este bot los busca cada REVISION_PAGOS segundos y los envía a los administradores.
+- Al aprobar suma los días del plan; al rechazar pide un motivo.
+- Los mensajes para usuarios del bot de atención se dejan en la tabla
+  `notificaciones`; el bot de atención se los entrega.
 """
 
 import csv
 import html
 import io
+import json
 import logging
 import math
 import os
@@ -81,7 +94,26 @@ AUTO_REGISTRO = os.environ.get("AUTO_REGISTRO", "1") == "1"
 TELEGRAM_API_PROXY = os.environ.get("TELEGRAM_API_PROXY", "").strip().rstrip("/")
 ALFABETO = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # sin 0/O/1/I para no confundir
 UNIDADES = {"m": 60, "h": 3600, "d": 86400}
-VIGENCIA_ENLACE = 600  # el enlace de invitación vence en 10 minutos
+# Duración de los enlaces de ingreso (personales y de pago)
+VIGENCIA_ENLACE = int(float(os.environ.get("VIGENCIA_ENLACE_DIAS", "7")) * 86400)
+REVISION_PAGOS = int(os.environ.get("REVISION_PAGOS", "5"))
+# @usuario del bot de atención, para indicarles a los usuarios antiguos dónde renovar
+BOT_ATENCION = os.environ.get("BOT_ATENCION_USUARIO", "").strip().lstrip("@")
+MOTIVOS_RECHAZO = [
+    "No se ve claro",
+    "Valor incorrecto",
+    "Pago no recibido",
+    "Comprobante repetido",
+]
+NOMBRES_METODO = {
+    "nequi": "Nequi",
+    "breb": "Llave Bre-B",
+    "plin": "Plin (Perú)",
+    "mexico": "Transferencia México",
+    "paypal": "PayPal",
+    "zelle": "Zelle",
+    "binance": "Binance",
+}
 
 # ---------- Tiempo ----------
 FMT = "%Y-%m-%dT%H:%M:%S"
@@ -126,6 +158,26 @@ def fmt_seg(seg):
 
 def tiempo_restante(vence_iso):
     return fmt_seg((parse(vence_iso) - ahora()).total_seconds())
+
+
+def texto_vigencia():
+    """Duración de un enlace en palabras: '7 días', '12 horas', '10 minutos'."""
+    s = VIGENCIA_ENLACE
+    if s % 86400 == 0:
+        n, u = s // 86400, "día"
+    elif s % 3600 == 0:
+        n, u = s // 3600, "hora"
+    else:
+        n, u = max(1, s // 60), "minuto"
+    return f"{n} {u}" + ("" if n == 1 else "s")
+
+
+def fmt_monto(valor, moneda):
+    if valor is None:
+        return "-"
+    v = float(valor)
+    txt = f"{int(v):,}".replace(",", ".") if v.is_integer() else f"{v:.2f}"
+    return f"{txt} {moneda or ''}".strip()
 
 
 # ---------- Base de datos (Postgres o SQLite) ----------
@@ -374,6 +426,61 @@ async def avisar_admins(context, texto):
 
 
 
+def usa_bot_atencion(uid):
+    """True si el usuario ya envió algún comprobante por el bot de atención."""
+    return bool(
+        run(
+            "SELECT 1 AS x FROM pagos WHERE user_id = ? AND origen = 'atencion' LIMIT 1",
+            (uid,),
+            "one",
+        )
+    )
+
+
+def encolar_notificacion(uid, texto, botones=None):
+    """Deja un mensaje para que lo entregue el bot de atención.
+
+    texto: HTML de Telegram. botones: filas de [texto, dato]; un dato
+    'url:https://...' abre un enlace; 'm' = menú, 'g' = grupos, 'ec' = enviar comprobante.
+    """
+    run(
+        "INSERT INTO notificaciones (user_id, texto, botones, creada) VALUES (?, ?, ?, ?)",
+        (uid, texto, json.dumps(botones, ensure_ascii=False) if botones else None, iso(ahora())),
+    )
+
+
+def como_renovar(uid):
+    """Instrucción para renovar según el bot que usa la persona."""
+    if usa_bot_atencion(uid):
+        return "Para renovar, toca Renovar y elige tu plan."
+    if BOT_ATENCION:
+        return f"Para renovar, escribe a @{BOT_ATENCION} y envía tu comprobante desde el menú."
+    return "Para renovar, usa /pago y envía tu comprobante, o contacta al administrador."
+
+
+async def avisar_usuario(context, uid, texto, botones=None, por_atencion=None):
+    """Envía un mensaje al usuario por el bot que él usa.
+
+    Los usuarios del bot de atención quizá nunca iniciaron este bot, así que a
+    ellos se les deja en `notificaciones`. Devuelve True si se envió o se encoló.
+    """
+    if por_atencion is None:
+        por_atencion = usa_bot_atencion(uid)
+    if por_atencion:
+        try:
+            encolar_notificacion(uid, texto, botones)
+            return True
+        except Exception:
+            log.exception("No pude encolar la notificación para %s", uid)
+            return False
+    try:
+        await context.bot.send_message(uid, texto, parse_mode="HTML")
+        return True
+    except TelegramError as e:
+        log.warning("No pude avisar al usuario %s: %s", uid, e)
+        return False
+
+
 async def sacar_del_canal(context, chat_id, uid):
     """Expulsa sin bloquear. Devuelve True si funcionó."""
     try:
@@ -444,6 +551,7 @@ COMANDOS_ADMIN = COMANDOS_USUARIO + [
     ("usuarios", "[#alias]: activos y salidos, con tiempo y renovaciones"),
     ("vencer", "/vencer ID [#alias]: hacer vencer ahora (pruebas)"),
     ("quitar", "/quitar ID [#alias]: eliminar y expulsar de un canal"),
+    ("cancelar", "Cancelar el motivo de rechazo que estabas escribiendo"),
 ]
 
 
@@ -1112,7 +1220,7 @@ async def canjear(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         texto
-        + f"\n\nEntra aquí (sirve una sola vez y vence en {VIGENCIA_ENLACE // 60} min):\n{url}"
+        + f"\n\nEntra aquí (sirve una sola vez y vence en {texto_vigencia()}):\n{url}"
     )
 
 
@@ -1174,7 +1282,7 @@ async def entregar_enlace(context, responder, f):
         return
     await responder(
         f"{etiqueta(f)}: te quedan {tiempo_restante(f['vence'])}.\n"
-        f"Enlace (una sola vez, vence en {VIGENCIA_ENLACE // 60} min):\n{url}"
+        f"Enlace (una sola vez, vence en {texto_vigencia()}):\n{url}"
     )
 
 
@@ -1276,6 +1384,37 @@ def init_pagos():
         "CREATE UNIQUE INDEX IF NOT EXISTS enlaces_personales_pendiente_unico "
         "ON enlaces_acceso (user_id, chat_id) "
         "WHERE pago_id IS NULL AND estado = 'pendiente'"
+    )
+    # Columnas que usa el bot de atención (migración simple: ignora si ya existen)
+    for col in (
+        "origen TEXT",
+        "tipo TEXT",
+        "plan_meses INTEGER",
+        "plan_dias INTEGER",
+        "metodo TEXT",
+        "monto NUMERIC",
+        "moneda TEXT",
+        "motivo_rechazo TEXT",
+        "foto BYTEA",
+        "avisado_admins TEXT",
+    ):
+        try:
+            run(f"ALTER TABLE pagos ADD COLUMN {col}")
+        except Exception:
+            pass
+    run(
+        f"""
+        CREATE TABLE IF NOT EXISTS notificaciones (
+            id {pk},
+            user_id BIGINT NOT NULL,
+            texto TEXT NOT NULL,
+            botones TEXT,
+            creada TEXT NOT NULL,
+            estado TEXT NOT NULL DEFAULT 'pendiente',
+            enviada_en TEXT,
+            error TEXT
+        )
+        """
     )
 
 
@@ -1441,7 +1580,7 @@ async def entregar_enlace_pago(context, responder, acceso):
     await responder(
         f"Tu pago fue aprobado para #{acceso['alias']}.\n"
         "Este enlace personal es de un solo uso y vence en "
-        f"{VIGENCIA_ENLACE // 60} minutos:\n{url}\n\n"
+        f"{texto_vigencia()}:\n{url}\n\n"
         "La membresía comienza cuando tu cuenta de Telegram entra al canal. "
         "No reenvíes el enlace."
     )
@@ -1462,12 +1601,30 @@ def texto_pago(p, canal=None):
         f"🆔 ID: <a href=\"tg://user?id={p['user_id']}\">{p['user_id']}</a>",
         f"📅 Fecha: {fecha_seg(p['fecha'])}",
     ]
-    if canal and len(canales_activos()) > 1:
-        lineas.append(f"📺 Canal: #{esc(canal['alias'])}")
+    if canal and (len(canales_activos()) > 1 or p.get("origen") == "atencion"):
+        lineas.append(f"📺 Grupo: {esc(canal['titulo'] or '#' + canal['alias'])}")
+    if p.get("plan_dias"):
+        meses = p.get("plan_meses")
+        plan = f"{meses} {'mes' if meses == 1 else 'meses'} " if meses else ""
+        lineas.append(f"🗓 Plan: {plan}({p['plan_dias']} días)")
+    if p.get("metodo"):
+        lineas.append(f"💳 Método: {esc(NOMBRES_METODO.get(p['metodo'], p['metodo']))}")
+    if p.get("monto") is not None:
+        lineas.append(f"💰 Valor esperado: {esc(fmt_monto(p['monto'], p.get('moneda')))}")
+    if p.get("chat_id") is not None:
+        m = obtener(p["user_id"], p["chat_id"])
+        if m and m["estado"] == "activo" and parse(m["vence"]) > ahora():
+            lineas.append(f"⏳ Vence actualmente: {fecha_local(m['vence'])} (renovación)")
+        elif m:
+            cuando = f" el {fecha_local(m['expulsado_en'])}" if m.get("expulsado_en") else ""
+            lineas.append(f"⏳ Membresía vencida{cuando} (reingreso)")
+        else:
+            lineas.append("⏳ Usuario nuevo en este grupo")
+    if p.get("origen") == "atencion" and not p.get("foto"):
+        lineas.append("⚠️ Este comprobante llegó sin foto")
     lineas += [
-        "📸 Comprobante: Enviado",
         "",
-        "💡 Acción requerida: Revisa el comprobante y decide si aprobar o rechazar.",
+        "💡 Revisa el comprobante y decide si aprobar o rechazar.",
     ]
     return "\n".join(lineas)
 
@@ -1543,25 +1700,7 @@ async def recibir_comprobante(update: Update, context: ContextTypes.DEFAULT_TYPE
     await update.message.reply_text("Comprobante recibido, en revisión")
 
     p = run("SELECT * FROM pagos WHERE id = ?", (pago_id,), "one")
-    teclado = InlineKeyboardMarkup(
-        [[
-            InlineKeyboardButton("✅ Aprobar", callback_data=f"aprobar_{pago_id}"),
-            InlineKeyboardButton("❌ Rechazar", callback_data=f"rechazar_{pago_id}"),
-        ]]
-    )
-    enviados = 0
-    for adm in ADMIN_IDS:
-        try:
-            m = await context.bot.send_photo(
-                adm, file_id, caption=texto_pago(p, canal), parse_mode="HTML", reply_markup=teclado
-            )
-            run(
-                "INSERT INTO pagos_mensajes (pago_id, admin_id, message_id) VALUES (?, ?, ?)",
-                (pago_id, adm, m.message_id),
-            )
-            enviados += 1
-        except TelegramError as e:
-            log.warning("No pude enviar el comprobante %s al admin %s: %s", pago_id, adm, e)
+    enviados = await enviar_pago_a_admins(context, p, canal)
     log.info("Comprobante %s de %s enviado a %s admin(s)", pago_id, user.id, enviados)
     if not enviados:
         await update.message.reply_text(
@@ -1569,138 +1708,290 @@ async def recibir_comprobante(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
 
 
+def teclado_decision(pago_id):
+    return InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("✅ Aprobar", callback_data=f"aprobar_{pago_id}"),
+            InlineKeyboardButton("❌ Rechazar", callback_data=f"rechazar_{pago_id}"),
+        ]]
+    )
+
+
+def teclado_motivos(pago_id):
+    filas = [
+        [InlineKeyboardButton(m, callback_data=f"motivo_{pago_id}_{i}")]
+        for i, m in enumerate(MOTIVOS_RECHAZO)
+    ]
+    filas.append([InlineKeyboardButton("✍️ Otro (escribir motivo)", callback_data=f"motivo_{pago_id}_otro")])
+    filas.append([InlineKeyboardButton("↩️ Volver", callback_data=f"volver_{pago_id}")])
+    return InlineKeyboardMarkup(filas)
+
+
+async def enviar_pago_a_admins(context, p, canal):
+    """Envía el comprobante a cada administrador con Aprobar y Rechazar. Devuelve cuántos lo recibieron."""
+    pago_id = p["id"]
+    caption = texto_pago(p, canal)
+    teclado = teclado_decision(pago_id)
+    foto = p.get("foto")
+    if p.get("origen") == "atencion":
+        # El file_id del bot de atención no sirve aquí: se envían los bytes guardados.
+        foto = bytes(foto) if foto else None
+    else:
+        foto = p["file_id"]
+    enviados = 0
+    for adm in ADMIN_IDS:
+        try:
+            if foto:
+                m = await context.bot.send_photo(
+                    adm, foto, caption=caption, parse_mode="HTML", reply_markup=teclado
+                )
+                if isinstance(foto, bytes) and m.photo:
+                    foto = m.photo[-1].file_id  # para los demás admins se reutiliza
+            else:
+                m = await context.bot.send_message(
+                    adm, caption, parse_mode="HTML", reply_markup=teclado
+                )
+            run(
+                "INSERT INTO pagos_mensajes (pago_id, admin_id, message_id) VALUES (?, ?, ?)",
+                (pago_id, adm, m.message_id),
+            )
+            enviados += 1
+        except TelegramError as e:
+            log.warning("No pude enviar el comprobante %s al admin %s: %s", pago_id, adm, e)
+    return enviados
+
+
+async def revisar_pagos_atencion(context: ContextTypes.DEFAULT_TYPE):
+    """Busca comprobantes nuevos del bot de atención y los envía a los administradores."""
+    while True:
+        # Se marca antes de enviar para que un mismo pago no salga dos veces
+        p = run(
+            "UPDATE pagos SET avisado_admins = ? WHERE id = ("
+            "SELECT id FROM pagos WHERE origen = 'atencion' AND estado = 'pendiente' "
+            "AND avisado_admins IS NULL ORDER BY id LIMIT 1) RETURNING *",
+            (iso(ahora()),),
+            "one",
+        )
+        if not p:
+            return
+        canal = canal_activo(p["chat_id"]) if p["chat_id"] is not None else None
+        if not canal:
+            log.warning("Pago %s para un canal inactivo (%s)", p["id"], p["chat_id"])
+        enviados = await enviar_pago_a_admins(context, p, canal)
+        log.info("Comprobante %s (bot de atención) enviado a %s admin(s)", p["id"], enviados)
+        if not enviados:
+            run("UPDATE pagos SET avisado_admins = NULL WHERE id = ?", (p["id"],))
+            return  # se reintenta en la próxima revisión
+
+
+async def editar_aviso(context, chat_id, message_id, texto, reply_markup=None):
+    """Edita el aviso de un pago, sea foto con pie o mensaje de texto."""
+    try:
+        await context.bot.edit_message_caption(
+            chat_id=chat_id, message_id=message_id,
+            caption=texto, parse_mode="HTML", reply_markup=reply_markup,
+        )
+    except TelegramError as e:
+        if "no caption" in str(e).lower() or "there is no" in str(e).lower():
+            await context.bot.edit_message_text(
+                texto, chat_id=chat_id, message_id=message_id,
+                parse_mode="HTML", reply_markup=reply_markup,
+            )
+        else:
+            raise
+
+
 async def decidir_pago(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Botones del aviso: aprobar, rechazar (muestra motivos), volver y motivo."""
     q = update.callback_query
     admin = q.from_user
     if admin.id not in ADMIN_IDS:
         await q.answer("No tienes permiso.", show_alert=True)
         return
-    accion, pid = q.data.split("_", 1)
-    pago_id = int(pid)
+    partes = q.data.split("_")
+    accion, pago_id = partes[0], int(partes[1])
     p = run("SELECT * FROM pagos WHERE id = ?", (pago_id,), "one")
     if not p:
         await q.answer("Pago no encontrado.", show_alert=True)
         return
+    if p["estado"] != "pendiente":
+        await q.answer("Este pago ya fue procesado.", show_alert=True)
+        return
 
-    nuevo = "aprobado" if accion == "aprobar" else "rechazado"
+    if accion == "rechazar":
+        await q.answer()
+        await q.edit_message_reply_markup(reply_markup=teclado_motivos(pago_id))
+        return
+    if accion == "volver":
+        await q.answer()
+        await q.edit_message_reply_markup(reply_markup=teclado_decision(pago_id))
+        return
+    if accion == "motivo":
+        clave = partes[2]
+        if clave == "otro":
+            context.user_data["motivo_otro"] = pago_id
+            await q.answer()
+            await q.message.reply_text(
+                f"Escribe el motivo del rechazo del pago {pago_id}. "
+                "Se lo enviaré tal cual al usuario. Escribe /cancelar para no rechazarlo."
+            )
+            return
+        try:
+            motivo = MOTIVOS_RECHAZO[int(clave)]
+        except (ValueError, IndexError):
+            await q.answer("Motivo no válido.", show_alert=True)
+            return
+        aviso = await aplicar_decision(context, admin, p, "rechazado", motivo)
+        await q.answer(aviso, show_alert=aviso not in ("Aprobado", "Rechazado"))
+        return
+    # aprobar
+    aviso = await aplicar_decision(context, admin, p, "aprobado")
+    await q.answer(aviso, show_alert=aviso not in ("Aprobado", "Rechazado"))
+
+
+async def motivo_escrito(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Texto que escribe un admin después de elegir 'Otro' como motivo de rechazo."""
+    pago_id = context.user_data.pop("motivo_otro", None)
+    if pago_id is None:
+        return
+    motivo = (update.message.text or "").strip()[:300]
+    if not motivo:
+        context.user_data["motivo_otro"] = pago_id
+        await update.message.reply_text("Escribe el motivo en un mensaje de texto.")
+        return
+    p = run("SELECT * FROM pagos WHERE id = ?", (pago_id,), "one")
+    if not p or p["estado"] != "pendiente":
+        await update.message.reply_text("Ese pago ya fue procesado.")
+        return
+    aviso = await aplicar_decision(context, update.effective_user, p, "rechazado", motivo)
+    await update.message.reply_text(
+        f"Pago {pago_id} rechazado. Motivo: {motivo}" if aviso == "Rechazado" else aviso
+    )
+
+
+async def cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    if context.user_data.pop("motivo_otro", None) is not None:
+        await update.message.reply_text("Listo, no rechacé el pago. Sigue pendiente.")
+    else:
+        await update.message.reply_text("No había nada que cancelar.")
+
+
+async def aplicar_decision(context, admin, p, nuevo, motivo=None):
+    """Aprueba o rechaza un pago. Devuelve un texto corto para mostrar al admin."""
+    pago_id = p["id"]
     ahora_iso = iso(ahora())
     # Decisión atómica: solo una persona la consigue, aunque pulsen a la vez
     ganado = run(
-        "UPDATE pagos SET estado = ?, admin_que_decidio = ?, fecha_decision = ? "
-        "WHERE id = ? AND estado = 'pendiente' RETURNING id",
-        (nuevo, f"{admin.full_name} ({admin.id})", ahora_iso, pago_id),
+        "UPDATE pagos SET estado = ?, admin_que_decidio = ?, fecha_decision = ?, "
+        "motivo_rechazo = ? WHERE id = ? AND estado = 'pendiente' RETURNING id",
+        (nuevo, f"{admin.full_name} ({admin.id})", ahora_iso, motivo, pago_id),
         "one",
     )
     if not ganado:
-        await q.answer("Este pago ya fue procesado.", show_alert=True)
-        return
+        return "Este pago ya fue procesado."
 
     def deshacer():
         run(
             "UPDATE pagos SET estado = 'pendiente', admin_que_decidio = NULL, "
-            "fecha_decision = NULL WHERE id = ?",
+            "fecha_decision = NULL, motivo_rechazo = NULL WHERE id = ?",
             (pago_id,),
         )
 
     uid = p["user_id"]
+    por_atencion = p.get("origen") == "atencion"
+    dias = int(p.get("plan_dias") or DIAS_MEMBRESIA)
     canal = canal_activo(p["chat_id"]) if p["chat_id"] is not None else None
-    avisado = True
+    nombre_canal = html.escape((canal["titulo"] or canal["alias"]) if canal else "")
+    aviso_base = texto_pago(p, canal)  # antes de cambiar la membresía
+    botones = None
+
     if nuevo == "aprobado":
         if not canal:
             deshacer()
-            await q.answer("El canal de este pago ya no está disponible.", show_alert=True)
-            return
-
+            return "El canal de este pago ya no está disponible."
         try:
             miembro = await context.bot.get_chat_member(canal["chat_id"], uid)
         except TelegramError as e:
             log.error("No pude comprobar la membresía de %s: %s", uid, e)
             deshacer()
-            await q.answer(
-                "No pude comprobar si el usuario ya está en el canal. Intenta de nuevo.",
-                show_alert=True,
-            )
-            return
+            return "No pude comprobar si el usuario ya está en el canal. Intenta de nuevo."
 
         if miembro.status in ("member", "administrator", "creator"):
             try:
-                vence = registrar(uid, canal["chat_id"], p["nombre"], DIAS_MEMBRESIA)
+                vence = registrar(uid, canal["chat_id"], p["nombre"], dias)
             except Exception:
                 log.exception("Error renovando el pago %s", pago_id)
                 deshacer()
-                await q.answer("Error al renovar la membresía. Intenta de nuevo.", show_alert=True)
-                return
-            log.info(
-                "Pago %s aprobado por %s: membresía renovada para %s en %s",
-                pago_id,
-                admin.id,
-                uid,
-                canal["alias"],
-            )
+                return "Error al renovar la membresía. Intenta de nuevo."
+            log.info("Pago %s aprobado por %s: +%s días para %s en %s", pago_id, admin.id, dias, uid, canal["alias"])
             texto = (
-                f"✅ Tu pago fue aprobado. Como ya estás dentro de "
-                f"{canal['titulo'] or canal['alias']}, tu membresía fue renovada "
-                f"por {DIAS_MEMBRESIA} días y vence el {fecha_local(vence)}."
+                f"✅ Tu pago fue aprobado. Tu membresía de <b>{nombre_canal}</b> "
+                f"se renovó por {dias} días y vence el {fecha_local(vence)}."
             )
+            botones = [[["Menú principal", "m"]]]
         else:
-            segundos = DIAS_MEMBRESIA * 86400
             try:
                 run(
                     "INSERT INTO accesos_pago "
                     "(pago_id, user_id, chat_id, segundos, estado, creada) "
                     "VALUES (?, ?, ?, ?, 'pendiente', ?)",
-                    (pago_id, uid, canal["chat_id"], segundos, iso(ahora())),
+                    (pago_id, uid, canal["chat_id"], dias * 86400, iso(ahora())),
                 )
                 url = await crear_enlace_pago(context, pago_id)
             except Exception:
                 log.exception("Error creando el enlace de acceso del pago %s", pago_id)
                 run("DELETE FROM accesos_pago WHERE pago_id = ?", (pago_id,))
                 deshacer()
-                await q.answer("Error al crear el enlace. Intenta de nuevo.", show_alert=True)
-                return
-            log.info(
-                "Pago %s aprobado por %s: enlace personal creado para %s en %s",
-                pago_id,
-                admin.id,
-                uid,
-                canal["alias"],
-            )
+                return "Error al crear el enlace. Intenta de nuevo."
+            vence_enlace = fecha_local(iso(ahora() + timedelta(seconds=VIGENCIA_ENLACE)))
+            log.info("Pago %s aprobado por %s: enlace para %s en %s (%s días)", pago_id, admin.id, uid, canal["alias"], dias)
             texto = (
-                f"✅ Tu pago fue aprobado. Entra a {canal['titulo'] or canal['alias']} "
-                f"con este enlace personal de un solo uso (vence en "
-                f"{VIGENCIA_ENLACE // 60} minutos):\n\n{url}\n\n"
-                "La membresía empieza cuando tu cuenta de Telegram entra al canal. "
-                "No reenvíes el enlace. Si vence, escribe /enlace para recibir otro."
+                f"✅ Tu pago fue aprobado. Entra a <b>{nombre_canal}</b> con este enlace "
+                f"personal. Sirve una sola vez, solo para tu cuenta, y vence el {vence_enlace}.\n\n"
+                f"{url}\n\n"
+                f"Tu membresía de {dias} días empieza cuando entres al grupo. No reenvíes el enlace: "
+                "si lo usa otra cuenta, será expulsada."
             )
+            if not por_atencion:
+                texto += " Si vence, escribe /enlace para recibir otro."
+            botones = [[["Entrar al grupo", f"url:{url}"]], [["Menú principal", "m"]]]
         etiqueta_dec = "✅ Aprobado"
     else:
-        log.info("Pago %s rechazado por %s", pago_id, admin.id)
+        log.info("Pago %s rechazado por %s: %s", pago_id, admin.id, motivo)
+        m = obtener(uid, p["chat_id"]) if p["chat_id"] is not None else None
+        extra = ""
+        if m and m["estado"] == "activo" and parse(m["vence"]) > ahora():
+            extra = f"\nTu membresía actual sigue vigente hasta el {fecha_local(m['vence'])}."
         texto = (
-            "❌ Tu comprobante fue rechazado. Puedes volver a intentarlo con /pago "
-            "enviando un comprobante válido."
+            "❌ Tu comprobante fue rechazado."
+            + (f"\nMotivo: <b>{html.escape(motivo)}</b>" if motivo else "")
+            + extra
+            + "\n\nPuedes enviar un comprobante nuevo cuando quieras."
         )
+        if not por_atencion:
+            texto += " Usa /pago."
+        botones = [[["Enviar otro comprobante", "ec"]], [["Menú principal", "m"]]]
         etiqueta_dec = "❌ Rechazado"
 
-    try:
-        await context.bot.send_message(uid, texto)
-    except TelegramError as e:
-        avisado = False
-        log.warning("No pude avisar al usuario %s del pago %s: %s", uid, pago_id, e)
+    avisado = await avisar_usuario(context, uid, texto, botones, por_atencion=por_atencion)
 
     resultado = f"{etiqueta_dec} por {html.escape(admin.full_name)} el {fecha_seg(ahora_iso)}"
+    if motivo:
+        resultado += f"\nMotivo: {html.escape(motivo)}"
     if not avisado:
         resultado += "\n⚠️ No pude avisar al usuario (¿bloqueó el bot?)."
-    caption = texto_pago(p, canal) + "\n\n" + resultado
+    elif por_atencion:
+        resultado += "\n📨 El bot de atención le entregará el aviso."
+    caption = aviso_base + "\n\n" + resultado
     destinos = run("SELECT admin_id, message_id FROM pagos_mensajes WHERE pago_id = ?", (pago_id,), "all")
     for d in destinos:
         try:
-            await context.bot.edit_message_caption(
-                chat_id=d["admin_id"], message_id=d["message_id"],
-                caption=caption, parse_mode="HTML", reply_markup=None,
-            )
+            await editar_aviso(context, d["admin_id"], d["message_id"], caption, None)
         except TelegramError as e:
             log.warning("No pude editar el mensaje del pago %s al admin %s: %s", pago_id, d["admin_id"], e)
-    await q.answer("Aprobado" if nuevo == "aprobado" else "Rechazado")
+    return "Aprobado" if nuevo == "aprobado" else "Rechazado"
 
 
 async def revocar_enlaces_acceso_pago(context, accesos, enlace_usado, uid):
@@ -1834,11 +2125,13 @@ async def procesar_entrada_acceso(context, cm, canal, user):
                     url_nuevo = None
                     destino = None
                 if url_nuevo and destino is not None:
-                    await context.bot.send_message(
+                    await avisar_usuario(
+                        context,
                         destino,
-                        f"El enlace anterior fue usado por otra cuenta. "
-                        f"Tu nuevo enlace personal (un solo uso, vence en "
-                        f"{VIGENCIA_ENLACE // 60} minutos):\n{url_nuevo}",
+                        "El enlace anterior fue usado por otra cuenta, que ya fue expulsada. "
+                        f"Este es tu nuevo enlace personal (un solo uso, vence en "
+                        f"{texto_vigencia()}):\n{url_nuevo}",
+                        [[["Entrar al grupo", f"url:{url_nuevo}"]]],
                     )
             except TelegramError as e:
                 log.error(
@@ -1942,14 +2235,13 @@ async def procesar_entrada_acceso(context, cm, canal, user):
         f"Acceso de pago(s) {pagos} activado en #{canal['alias']}: "
         f"{user.full_name} ({user.id}). Vence {fecha_local(vence)}.",
     )
-    try:
-        await context.bot.send_message(
-            user.id,
-            f"Tu membresía de {canal['titulo'] or canal['alias']} ya está activa. "
-            f"Vence el {fecha_local(vence)}.",
-        )
-    except TelegramError as e:
-        log.warning("No pude confirmar la activación al usuario %s: %s", user.id, e)
+    await avisar_usuario(
+        context,
+        user.id,
+        f"✅ Ya estás dentro de <b>{html.escape(canal['titulo'] or canal['alias'])}</b>. "
+        f"Tu membresía vence el {fecha_local(vence)}.",
+        [[["Menú principal", "m"]]],
+    )
     return True
 
 
@@ -1980,13 +2272,13 @@ async def nuevo_miembro(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if fila and fila["estado"] == "expulsado":
         log.info("Reingreso sin renovar: %s (%s) en %s", nombre, user.id, donde)
         await sacar_del_canal(context, chat_id, user.id)
-        try:
-            await context.bot.send_message(
-                user.id,
-                "Tu membresía venció. Contacta al administrador para renovar y volver a entrar.",
-            )
-        except TelegramError:
-            pass
+        await avisar_usuario(
+            context,
+            user.id,
+            f"Tu membresía de {html.escape(canal['titulo'] or canal['alias'])} venció. "
+            + como_renovar(user.id),
+            [[["Renovar", "g"]]],
+        )
         await avisar_admins(
             context,
             f"Reingreso sin renovar en {donde}, expulsado de nuevo: {nombre} ({user.id}).",
@@ -2044,15 +2336,13 @@ async def revisar(context: ContextTypes.DEFAULT_TYPE):
                     (iso(ahora()), uid, chat_id),
                 )
                 log.info("EXPULSIÓN EXITOSA: %s (%s) de %s", nombre, uid, canal)
-                try:
-                    await context.bot.send_message(
-                        uid,
-                        f"Tu membresía de {canal} venció y fuiste retirado. "
-                        "Usa /pago para enviar tu comprobante o contacta al administrador. "
-                        "Si te dio una llave manual, puedes usar /canjear.",
-                    )
-                except TelegramError:
-                    pass
+                await avisar_usuario(
+                    context,
+                    uid,
+                    f"Tu membresía de {html.escape(canal)} venció y saliste del grupo. "
+                    + como_renovar(uid),
+                    [[["Renovar", "g"]]],
+                )
                 await avisar_admins(
                     context, f"Expulsado por vencimiento de {canal}: {nombre} ({uid})."
                 )
@@ -2080,14 +2370,13 @@ async def revisar(context: ContextTypes.DEFAULT_TYPE):
         )
         faltan = tiempo_restante(f["vence"])
         log.info("ACCIÓN: recordatorio a %s (%s) de %s, quedan %s", nombre, uid, canal, faltan)
-        try:
-            await context.bot.send_message(
-                uid,
-                f"Tu membresía de {canal} vence en {faltan} ({fecha_local(f['vence'])}). "
-                "Contacta al administrador para renovar.",
-            )
-        except TelegramError as e:
-            log.warning("No pude enviar recordatorio a %s: %s", uid, e)
+        await avisar_usuario(
+            context,
+            uid,
+            f"⏰ Tu membresía de {html.escape(canal)} vence en {faltan} "
+            f"({fecha_local(f['vence'])}). " + como_renovar(uid),
+            [[["Renovar", "g"]]],
+        )
 
 
 async def error_handler(update, context: ContextTypes.DEFAULT_TYPE):
@@ -2120,13 +2409,25 @@ def main():
         MessageHandler(filters.Document.ALL & filters.CaptionRegex(r"^/importar"), importar)
     )
     app.add_handler(CallbackQueryHandler(pago_canal_boton, pattern=r"^pagocanal_-?\d+$"))
-    app.add_handler(CallbackQueryHandler(decidir_pago, pattern=r"^(aprobar|rechazar)_\d+$"))
+    app.add_handler(
+        CallbackQueryHandler(
+            decidir_pago, pattern=r"^((aprobar|rechazar|volver)_\d+|motivo_\d+_(\d+|otro))$"
+        )
+    )
+    app.add_handler(CommandHandler("cancelar", cancelar))
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & filters.User(list(ADMIN_IDS)),
+            motivo_escrito,
+        )
+    )
     app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, recibir_comprobante))
     app.add_handler(ChatMemberHandler(nuevo_miembro, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(canal_cambio, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_error_handler(error_handler)
 
     app.job_queue.run_repeating(revisar, interval=REVISION_SEGUNDOS, first=10)
+    app.job_queue.run_repeating(revisar_pagos_atencion, interval=REVISION_PAGOS, first=15)
 
     log.info("Bot en marcha...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
