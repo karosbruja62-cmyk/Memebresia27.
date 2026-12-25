@@ -9,6 +9,7 @@ Bot de Telegram para controlar membresías de un canal o grupo (v2).
 - Llaves de un solo uso (/llave, /canjear): el admin crea una llave con la
   duración que quiera; al canjearla empieza a correr el tiempo y al vencer
   se expulsa automáticamente. La llave queda inutilizable.
+- Los pagos aprobados envían un enlace personal; la membresía empieza al entrar.
 
 Variables de entorno:
     BOT_TOKEN         token de @BotFather                      (obligatoria)
@@ -22,7 +23,6 @@ Variables de entorno:
     TZ_OFFSET         diferencia horaria para mostrar fechas   (def. -5)
     AUTO_REGISTRO     1 registra a quien entra, 0 no           (def. 1)
     TELEGRAM_API_PROXY URL de un proxy hacia api.telegram.org  (opcional)
-                      (usa 0 si vendes el acceso solo con llaves)
 """
 
 import csv
@@ -405,14 +405,9 @@ def nuevo_codigo():
     )
 
 
-async def crear_enlace(context, chat_id):
-    """Enlace de un solo uso y válido solo para ESE canal."""
-    link = await context.bot.create_chat_invite_link(
-        chat_id,
-        member_limit=1,
-        expire_date=int(ahora().timestamp()) + VIGENCIA_ENLACE,
-    )
-    return link.invite_link
+async def crear_enlace(context, chat_id, uid):
+    """Crea un enlace de un solo uso asociado a una cuenta de Telegram."""
+    return await crear_enlace_personal(context, chat_id, uid)
 
 
 async def ya_esta_en_canal(context, uid, chat_id):
@@ -477,7 +472,8 @@ async def post_init(app: Application):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Hola. Este bot controla las membresías de los canales.\n"
-        "Si tienes una llave, actívala con: /canjear TU-LLAVE (cada llave es para un solo canal)\n"
+        "Si aprobaron tu comprobante, usa el enlace que recibiste para entrar; no necesitas canjear una llave.\n"
+        "Si el administrador te dio una llave manual, actívala con: /canjear TU-LLAVE\n"
         "Para ver cuánto tiempo te queda: /tiempo\n"
         "Si tu enlace venció y tu membresía sigue activa: /enlace\n"
         "Usa /miid para ver tu ID y compartirlo con el administrador."
@@ -795,13 +791,17 @@ async def tiempo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     if not filas:
         await update.message.reply_text(
-            "No tienes una membresía registrada. Para obtenerla usa /canjear TU-LLAVE."
+            "No tienes una membresía registrada. Para pagar y enviar tu comprobante usa /pago. "
+            "Si el administrador te dio una llave manual, usa /canjear TU-LLAVE."
         )
         return
     lineas = []
     for f in filas:
         if f["estado"] != "activo" or parse(f["vence"]) <= ahora():
-            lineas.append(f"{etiqueta(f)}: venció. Renueva con /canjear TU-LLAVE.")
+            lineas.append(
+                f"{etiqueta(f)}: venció. Para renovar, usa /pago y envía tu comprobante "
+                "o contacta al administrador. Si te dio una llave manual, usa /canjear."
+            )
         else:
             lineas.append(
                 f"{etiqueta(f)}: te quedan {tiempo_restante(f['vence'])} "
@@ -1097,9 +1097,15 @@ async def canjear(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(texto + "\nYa estás dentro del canal.")
         return
     try:
-        url = await crear_enlace(context, chat_id)
+        url = await crear_enlace(context, chat_id, user.id)
     except TelegramError as e:
         log.error("No pude crear el enlace: %s", e)
+        await update.message.reply_text(
+            texto + "\nNo pude generar el enlace, escribe /enlace en un momento."
+        )
+        return
+    except Exception:
+        log.exception("Error guardando el enlace de la llave %s", codigo)
         await update.message.reply_text(
             texto + "\nNo pude generar el enlace, escribe /enlace en un momento."
         )
@@ -1123,27 +1129,47 @@ def membresias_vigentes(uid):
 async def enlace(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
         return
+    pendientes = accesos_pago_pendientes(update.effective_user.id)
     vigentes = membresias_vigentes(update.effective_user.id)
-    if not vigentes:
+    if not pendientes and not vigentes:
         await update.message.reply_text("No tienes una membresía activa.")
         return
-    if len(vigentes) > 1:
+    if len(pendientes) + len(vigentes) > 1:
         kb = [
-            [InlineKeyboardButton(etiqueta(f), callback_data=f"enl:{f['chat_id']}")]
-            for f in vigentes
+            [
+                InlineKeyboardButton(
+                    f"Acceso aprobado · #{f['alias']}",
+                    callback_data=f"acc:{f['pago_id']}",
+                )
+            ]
+            for f in pendientes
         ]
-        await update.message.reply_text(
-            "¿De qué canal quieres el enlace?", reply_markup=InlineKeyboardMarkup(kb)
+        kb.extend(
+            [
+                [InlineKeyboardButton(etiqueta(f), callback_data=f"enl:{f['chat_id']}")]
+                for f in vigentes
+            ]
         )
+        await update.message.reply_text(
+            "¿Para qué acceso necesitas un enlace?",
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
+        return
+    if pendientes:
+        await entregar_enlace_pago(context, update.message.reply_text, pendientes[0])
         return
     await entregar_enlace(context, update.message.reply_text, vigentes[0])
 
 
 async def entregar_enlace(context, responder, f):
     try:
-        url = await crear_enlace(context, f["chat_id"])
+        url = await crear_enlace(context, f["chat_id"], f["user_id"])
     except TelegramError as e:
         log.error("No pude crear el enlace: %s", e)
+        await responder("No pude generar el enlace, intenta de nuevo.")
+        return
+    except Exception:
+        log.exception("Error guardando el enlace para %s", f["user_id"])
         await responder("No pude generar el enlace, intenta de nuevo.")
         return
     await responder(
@@ -1162,6 +1188,24 @@ async def enlace_boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await entregar_enlace(context, q.message.reply_text, f)
             return
     await q.message.reply_text("No tienes una membresía activa en ese canal.")
+
+
+async def acceso_pendiente_boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    pago_id = int(q.data.split(":", 1)[1])
+    acceso = run(
+        "SELECT a.*, c.alias, c.titulo FROM accesos_pago a "
+        "JOIN canales c ON c.chat_id = a.chat_id "
+        "WHERE a.pago_id = ? AND a.user_id = ? AND a.estado = 'pendiente' "
+        "AND c.activo = 1",
+        (pago_id, q.from_user.id),
+        "one",
+    )
+    if not acceso:
+        await q.message.reply_text("Ese acceso ya no está pendiente o no te pertenece.")
+        return
+    await entregar_enlace_pago(context, q.message.reply_text, acceso)
 
 
 # ---------- Comprobantes de pago (aprobación por admin) ----------
@@ -1193,6 +1237,213 @@ def init_pagos():
             PRIMARY KEY (pago_id, admin_id)
         )
         """
+    )
+    run(
+        """
+        CREATE TABLE IF NOT EXISTS accesos_pago (
+            pago_id BIGINT PRIMARY KEY,
+            user_id BIGINT NOT NULL,
+            chat_id BIGINT NOT NULL,
+            segundos BIGINT NOT NULL,
+            estado TEXT NOT NULL DEFAULT 'pendiente',
+            creada TEXT NOT NULL,
+            activada TEXT
+        )
+        """
+    )
+    run(
+        """
+        CREATE TABLE IF NOT EXISTS enlaces_acceso (
+            identificador TEXT PRIMARY KEY,
+            pago_id BIGINT,
+            user_id BIGINT NOT NULL,
+            chat_id BIGINT NOT NULL,
+            invite_link TEXT,
+            creada TEXT NOT NULL,
+            vence TEXT NOT NULL,
+            estado TEXT NOT NULL DEFAULT 'pendiente',
+            usado_por BIGINT,
+            usado_en TEXT
+        )
+        """
+    )
+    run(
+        "CREATE UNIQUE INDEX IF NOT EXISTS enlaces_acceso_pago_pendiente_unico "
+        "ON enlaces_acceso (pago_id) "
+        "WHERE pago_id IS NOT NULL AND estado = 'pendiente'"
+    )
+    run(
+        "CREATE UNIQUE INDEX IF NOT EXISTS enlaces_personales_pendiente_unico "
+        "ON enlaces_acceso (user_id, chat_id) "
+        "WHERE pago_id IS NULL AND estado = 'pendiente'"
+    )
+
+
+def accesos_pago_pendientes(uid):
+    return run(
+        "SELECT a.*, c.alias, c.titulo FROM accesos_pago a "
+        "JOIN canales c ON c.chat_id = a.chat_id "
+        "WHERE a.user_id = ? AND a.estado = 'pendiente' AND c.activo = 1 "
+        "ORDER BY a.creada, a.pago_id",
+        (uid,),
+        "all",
+    )
+
+
+async def crear_enlace_pago(context, pago_id):
+    acceso = run(
+        "SELECT * FROM accesos_pago WHERE pago_id = ? AND estado = 'pendiente'",
+        (pago_id,),
+        "one",
+    )
+    if not acceso:
+        raise ValueError(f"No hay un acceso pendiente para el pago {pago_id}")
+
+    anteriores = run(
+        "SELECT identificador, invite_link, vence FROM enlaces_acceso "
+        "WHERE pago_id = ? AND estado = 'pendiente'",
+        (pago_id,),
+        "all",
+    )
+    for anterior in anteriores:
+        if anterior["invite_link"]:
+            try:
+                await context.bot.revoke_chat_invite_link(
+                    acceso["chat_id"], anterior["invite_link"]
+                )
+            except TelegramError:
+                if parse(anterior["vence"]) > ahora():
+                    log.exception(
+                        "No pude revocar el enlace anterior del pago %s", pago_id
+                    )
+                    raise
+        run(
+            "UPDATE enlaces_acceso SET estado = 'reemplazado', invite_link = NULL "
+            "WHERE identificador = ? AND estado = 'pendiente'",
+            (anterior["identificador"],),
+        )
+
+    identificador = "p-" + secrets.token_hex(12)
+    creada = ahora()
+    vence = creada + timedelta(seconds=VIGENCIA_ENLACE)
+    enlace = await context.bot.create_chat_invite_link(
+        acceso["chat_id"],
+        name=identificador,
+        member_limit=1,
+        expire_date=int(vence.timestamp()),
+    )
+    try:
+        run(
+            "INSERT INTO enlaces_acceso "
+            "(identificador, pago_id, user_id, chat_id, invite_link, creada, vence, estado) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'pendiente')",
+            (
+                identificador,
+                pago_id,
+                acceso["user_id"],
+                acceso["chat_id"],
+                enlace.invite_link,
+                iso(creada),
+                iso(vence),
+            ),
+        )
+    except Exception:
+        try:
+            await context.bot.revoke_chat_invite_link(
+                acceso["chat_id"], enlace.invite_link
+            )
+        except TelegramError:
+            log.exception("No pude revocar un enlace no registrado del pago %s", pago_id)
+        raise
+    return enlace.invite_link
+
+
+async def crear_enlace_personal(context, chat_id, uid):
+    anteriores = run(
+        "SELECT identificador, invite_link, vence FROM enlaces_acceso "
+        "WHERE pago_id IS NULL AND user_id = ? AND chat_id = ? AND estado = 'pendiente'",
+        (uid, chat_id),
+        "all",
+    )
+    for anterior in anteriores:
+        if anterior["invite_link"]:
+            try:
+                await context.bot.revoke_chat_invite_link(chat_id, anterior["invite_link"])
+            except TelegramError:
+                if parse(anterior["vence"]) > ahora():
+                    log.exception("No pude revocar el enlace anterior de %s en %s", uid, chat_id)
+                    raise
+        run(
+            "UPDATE enlaces_acceso SET estado = 'reemplazado', invite_link = NULL "
+            "WHERE identificador = ? AND estado = 'pendiente'",
+            (anterior["identificador"],),
+        )
+
+    identificador = "u-" + secrets.token_hex(12)
+    creada = ahora()
+    vence = creada + timedelta(seconds=VIGENCIA_ENLACE)
+    enlace = await context.bot.create_chat_invite_link(
+        chat_id,
+        name=identificador,
+        member_limit=1,
+        expire_date=int(vence.timestamp()),
+    )
+    try:
+        run(
+            "INSERT INTO enlaces_acceso "
+            "(identificador, user_id, chat_id, invite_link, creada, vence, estado) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'pendiente')",
+            (identificador, uid, chat_id, enlace.invite_link, iso(creada), iso(vence)),
+        )
+    except Exception:
+        try:
+            await context.bot.revoke_chat_invite_link(chat_id, enlace.invite_link)
+        except TelegramError:
+            log.exception("No pude revocar un enlace no registrado de %s en %s", uid, chat_id)
+        raise
+    return enlace.invite_link
+
+
+async def finalizar_enlace_personal(context, enlace, estado, uid=None):
+    if enlace["invite_link"]:
+        try:
+            await context.bot.revoke_chat_invite_link(
+                enlace["chat_id"], enlace["invite_link"]
+            )
+        except TelegramError as e:
+            log.warning(
+                "No pude revocar el enlace %s: %s", enlace["identificador"], e
+            )
+    usado = estado == "usado"
+    run(
+        "UPDATE enlaces_acceso SET estado = ?, invite_link = NULL, "
+        "usado_por = ?, usado_en = ? WHERE identificador = ?",
+        (
+            estado,
+            uid if usado else None,
+            iso(ahora()) if usado else None,
+            enlace["identificador"],
+        ),
+    )
+
+
+async def entregar_enlace_pago(context, responder, acceso):
+    try:
+        url = await crear_enlace_pago(context, acceso["pago_id"])
+    except TelegramError as e:
+        log.error("No pude crear el enlace del pago %s: %s", acceso["pago_id"], e)
+        await responder("No pude generar el enlace, intenta de nuevo en un momento.")
+        return
+    except Exception:
+        log.exception("Error preparando el enlace del pago %s", acceso["pago_id"])
+        await responder("No pude generar el enlace, intenta de nuevo en un momento.")
+        return
+    await responder(
+        f"Tu pago fue aprobado para #{acceso['alias']}.\n"
+        "Este enlace personal es de un solo uso y vence en "
+        f"{VIGENCIA_ENLACE // 60} minutos:\n{url}\n\n"
+        "La membresía comienza cuando tu cuenta de Telegram entra al canal. "
+        "No reenvíes el enlace."
     )
 
 
@@ -1359,23 +1610,68 @@ async def decidir_pago(update: Update, context: ContextTypes.DEFAULT_TYPE):
             deshacer()
             await q.answer("El canal de este pago ya no está disponible.", show_alert=True)
             return
-        codigo = nuevo_codigo()
+
         try:
-            run(
-                "INSERT INTO llaves (codigo, segundos, creada, chat_id) VALUES (?, ?, ?, ?)",
-                (codigo, DIAS_MEMBRESIA * 86400, iso(ahora()), canal["chat_id"]),
-            )
-        except Exception:
-            log.exception("Error creando la llave del pago %s", pago_id)
+            miembro = await context.bot.get_chat_member(canal["chat_id"], uid)
+        except TelegramError as e:
+            log.error("No pude comprobar la membresía de %s: %s", uid, e)
             deshacer()
-            await q.answer("Error al crear la llave. Intenta de nuevo.", show_alert=True)
+            await q.answer(
+                "No pude comprobar si el usuario ya está en el canal. Intenta de nuevo.",
+                show_alert=True,
+            )
             return
-        log.info("Pago %s aprobado por %s: llave %s para %s en %s", pago_id, admin.id, codigo, uid, canal["alias"])
-        texto = (
-            f"✅ Tu pago fue aprobado. Tu llave para {canal['titulo'] or canal['alias']} "
-            f"({DIAS_MEMBRESIA} días):\n\n{codigo}\n\n"
-            f"Canjéala con: /canjear {codigo}"
-        )
+
+        if miembro.status in ("member", "administrator", "creator"):
+            try:
+                vence = registrar(uid, canal["chat_id"], p["nombre"], DIAS_MEMBRESIA)
+            except Exception:
+                log.exception("Error renovando el pago %s", pago_id)
+                deshacer()
+                await q.answer("Error al renovar la membresía. Intenta de nuevo.", show_alert=True)
+                return
+            log.info(
+                "Pago %s aprobado por %s: membresía renovada para %s en %s",
+                pago_id,
+                admin.id,
+                uid,
+                canal["alias"],
+            )
+            texto = (
+                f"✅ Tu pago fue aprobado. Como ya estás dentro de "
+                f"{canal['titulo'] or canal['alias']}, tu membresía fue renovada "
+                f"por {DIAS_MEMBRESIA} días y vence el {fecha_local(vence)}."
+            )
+        else:
+            segundos = DIAS_MEMBRESIA * 86400
+            try:
+                run(
+                    "INSERT INTO accesos_pago "
+                    "(pago_id, user_id, chat_id, segundos, estado, creada) "
+                    "VALUES (?, ?, ?, ?, 'pendiente', ?)",
+                    (pago_id, uid, canal["chat_id"], segundos, iso(ahora())),
+                )
+                url = await crear_enlace_pago(context, pago_id)
+            except Exception:
+                log.exception("Error creando el enlace de acceso del pago %s", pago_id)
+                run("DELETE FROM accesos_pago WHERE pago_id = ?", (pago_id,))
+                deshacer()
+                await q.answer("Error al crear el enlace. Intenta de nuevo.", show_alert=True)
+                return
+            log.info(
+                "Pago %s aprobado por %s: enlace personal creado para %s en %s",
+                pago_id,
+                admin.id,
+                uid,
+                canal["alias"],
+            )
+            texto = (
+                f"✅ Tu pago fue aprobado. Entra a {canal['titulo'] or canal['alias']} "
+                f"con este enlace personal de un solo uso (vence en "
+                f"{VIGENCIA_ENLACE // 60} minutos):\n\n{url}\n\n"
+                "La membresía empieza cuando tu cuenta de Telegram entra al canal. "
+                "No reenvíes el enlace. Si vence, escribe /enlace para recibir otro."
+            )
         etiqueta_dec = "✅ Aprobado"
     else:
         log.info("Pago %s rechazado por %s", pago_id, admin.id)
@@ -1407,6 +1703,256 @@ async def decidir_pago(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.answer("Aprobado" if nuevo == "aprobado" else "Rechazado")
 
 
+async def revocar_enlaces_acceso_pago(context, accesos, enlace_usado, uid):
+    for acceso in accesos:
+        enlaces = run(
+            "SELECT identificador, invite_link FROM enlaces_acceso "
+            "WHERE pago_id = ? AND estado = 'pendiente'",
+            (acceso["pago_id"],),
+            "all",
+        )
+        for enlace in enlaces:
+            if enlace["invite_link"]:
+                try:
+                    await context.bot.revoke_chat_invite_link(
+                        acceso["chat_id"], enlace["invite_link"]
+                    )
+                except TelegramError as e:
+                    log.warning(
+                        "No pude revocar el enlace %s del pago %s: %s",
+                        enlace["identificador"],
+                        acceso["pago_id"],
+                        e,
+                    )
+            estado = "usado" if enlace["identificador"] == enlace_usado else "revocado"
+            run(
+                "UPDATE enlaces_acceso SET estado = ?, invite_link = NULL, "
+                "usado_por = ?, usado_en = ? WHERE identificador = ?",
+                (
+                    estado,
+                    uid if estado == "usado" else None,
+                    iso(ahora()) if estado == "usado" else None,
+                    enlace["identificador"],
+                ),
+            )
+    if enlace_usado:
+        run(
+            "UPDATE enlaces_acceso SET estado = 'usado', invite_link = NULL, "
+            "usado_por = ?, usado_en = ? WHERE identificador = ?",
+            (uid, iso(ahora()), enlace_usado),
+        )
+
+
+async def procesar_entrada_acceso(context, cm, canal, user):
+    invitacion = getattr(cm, "invite_link", None)
+    identificador = getattr(invitacion, "name", None) if invitacion else None
+    url_invitacion = getattr(invitacion, "invite_link", None) if invitacion else None
+    enlace = None
+    if identificador:
+        enlace = run(
+            "SELECT e.*, a.estado AS estado_acceso FROM enlaces_acceso e "
+            "LEFT JOIN accesos_pago a ON a.pago_id = e.pago_id "
+            "WHERE e.identificador = ?",
+            (identificador,),
+            "one",
+        )
+    if not enlace and url_invitacion:
+        enlace = run(
+            "SELECT e.*, a.estado AS estado_acceso FROM enlaces_acceso e "
+            "LEFT JOIN accesos_pago a ON a.pago_id = e.pago_id "
+            "WHERE e.invite_link = ?",
+            (url_invitacion,),
+            "one",
+        )
+    if not enlace and identificador and re.fullmatch(r"[pu]-[0-9a-f]{24}", identificador):
+        removido = await sacar_del_canal(context, cm.chat.id, user.id)
+        if url_invitacion:
+            try:
+                await context.bot.revoke_chat_invite_link(cm.chat.id, url_invitacion)
+            except TelegramError as e:
+                log.warning("No pude revocar un enlace de pago sin registro: %s", e)
+        await avisar_admins(
+            context,
+            f"Se usó un enlace de pago sin registro en #{canal['alias']} por "
+            f"{user.full_name} ({user.id})."
+            + ("" if removido else " No pude expulsar a la persona; requiere revisión manual."),
+        )
+        return True
+    if enlace:
+        identificador = enlace["identificador"]
+
+    if enlace and (
+        enlace["chat_id"] != cm.chat.id or enlace["user_id"] != user.id
+    ):
+        removido = await sacar_del_canal(context, cm.chat.id, user.id)
+        url = enlace["invite_link"] or url_invitacion
+        if url:
+            try:
+                await context.bot.revoke_chat_invite_link(enlace["chat_id"], url)
+            except TelegramError as e:
+                log.warning(
+                    "No pude revocar el enlace usado por la cuenta incorrecta: %s", e
+                )
+        run(
+            "UPDATE enlaces_acceso SET estado = 'rechazado', invite_link = NULL, "
+            "usado_por = ?, usado_en = ? "
+            "WHERE identificador = ?",
+            (user.id, iso(ahora()), identificador),
+        )
+        log.warning(
+            "Enlace %s usado por una cuenta no autorizada: %s (%s)",
+            identificador,
+            user.full_name,
+            user.id,
+        )
+        await avisar_admins(
+            context,
+            f"Enlace de acceso {identificador} usado por una cuenta "
+            f"no autorizada en #{canal['alias']}: {user.full_name} ({user.id})."
+            + ("" if removido else " No pude expulsarla; requiere revisión manual."),
+        )
+        acceso = (
+            run(
+                "SELECT * FROM accesos_pago WHERE pago_id = ? AND estado = 'pendiente'",
+                (enlace["pago_id"],),
+                "one",
+            )
+            if enlace["pago_id"] is not None
+            else obtener(enlace["user_id"], enlace["chat_id"])
+        )
+        if acceso:
+            try:
+                if enlace["pago_id"] is not None:
+                    url_nuevo = await crear_enlace_pago(context, acceso["pago_id"])
+                    destino = acceso["user_id"]
+                elif acceso["estado"] == "activo" and parse(acceso["vence"]) > ahora():
+                    url_nuevo = await crear_enlace_personal(
+                        context, enlace["chat_id"], enlace["user_id"]
+                    )
+                    destino = enlace["user_id"]
+                else:
+                    url_nuevo = None
+                    destino = None
+                if url_nuevo and destino is not None:
+                    await context.bot.send_message(
+                        destino,
+                        f"El enlace anterior fue usado por otra cuenta. "
+                        f"Tu nuevo enlace personal (un solo uso, vence en "
+                        f"{VIGENCIA_ENLACE // 60} minutos):\n{url_nuevo}",
+                    )
+            except TelegramError as e:
+                log.error(
+                    "No pude reenviar un enlace de reemplazo para %s: %s",
+                    identificador,
+                    e,
+                )
+                await avisar_admins(
+                    context,
+                    f"No pude reenviar el enlace {identificador}. "
+                    "El usuario puede pedir otro con /enlace.",
+                )
+            except Exception:
+                log.exception(
+                    "Error reenviando el enlace de reemplazo %s", identificador
+                )
+                await avisar_admins(
+                    context,
+                    f"No pude reenviar el enlace {identificador}. "
+                    "El usuario puede pedir otro con /enlace.",
+                )
+        return True
+
+    if enlace and enlace["pago_id"] is None:
+        membresia = obtener(user.id, cm.chat.id)
+        if (
+            not membresia
+            or membresia["estado"] != "activo"
+            or parse(membresia["vence"]) <= ahora()
+        ):
+            removido = await sacar_del_canal(context, cm.chat.id, user.id)
+            await finalizar_enlace_personal(context, enlace, "rechazado")
+            await avisar_admins(
+                context,
+                f"Enlace personal sin membresía vigente usado por {user.full_name} "
+                f"({user.id}) en #{canal['alias']}."
+                + ("" if removido else " No pude expulsarlo; requiere revisión manual."),
+            )
+            return True
+        await finalizar_enlace_personal(context, enlace, "usado", user.id)
+        log.info(
+            "Enlace personal %s usado por %s (%s) en %s",
+            identificador,
+            user.full_name,
+            user.id,
+            canal["alias"],
+        )
+        return True
+
+    if enlace and enlace["estado_acceso"] != "pendiente":
+        return False
+
+    accesos = run(
+        "SELECT * FROM accesos_pago WHERE user_id = ? AND chat_id = ? "
+        "AND estado = 'pendiente' ORDER BY creada, pago_id",
+        (user.id, cm.chat.id),
+        "all",
+    )
+    if not accesos:
+        return False
+    if enlace and enlace["pago_id"] not in {a["pago_id"] for a in accesos}:
+        return False
+
+    segundos = sum(int(a["segundos"]) for a in accesos)
+    try:
+        vence = registrar_td(
+            user.id, cm.chat.id, user.full_name, timedelta(seconds=segundos)
+        )
+    except Exception:
+        log.exception("No pude activar el acceso aprobado para %s (%s)", user.full_name, user.id)
+        removido = await sacar_del_canal(context, cm.chat.id, user.id)
+        await avisar_admins(
+            context,
+            f"Error al activar el acceso aprobado de {user.full_name} ({user.id}) "
+            f"en #{canal['alias']}."
+            + ("" if removido else " No pude expulsarlo; requiere revisión manual."),
+        )
+        return True
+
+    for acceso in accesos:
+        run(
+            "UPDATE accesos_pago SET estado = 'activado', activada = ? "
+            "WHERE pago_id = ? AND estado = 'pendiente'",
+            (iso(ahora()), acceso["pago_id"]),
+        )
+    enlace_usado = identificador if enlace and enlace["pago_id"] in {
+        a["pago_id"] for a in accesos
+    } else None
+    await revocar_enlaces_acceso_pago(context, accesos, enlace_usado, user.id)
+
+    pagos = ", ".join(str(a["pago_id"]) for a in accesos)
+    log.info(
+        "Acceso de pago(s) %s activado para %s (%s) en %s",
+        pagos,
+        user.full_name,
+        user.id,
+        canal["alias"],
+    )
+    await avisar_admins(
+        context,
+        f"Acceso de pago(s) {pagos} activado en #{canal['alias']}: "
+        f"{user.full_name} ({user.id}). Vence {fecha_local(vence)}.",
+    )
+    try:
+        await context.bot.send_message(
+            user.id,
+            f"Tu membresía de {canal['titulo'] or canal['alias']} ya está activa. "
+            f"Vence el {fecha_local(vence)}.",
+        )
+    except TelegramError as e:
+        log.warning("No pude confirmar la activación al usuario %s: %s", user.id, e)
+    return True
+
+
 # ---------- Entrada de nuevos miembros ----------
 async def nuevo_miembro(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cm = update.chat_member
@@ -1422,6 +1968,8 @@ async def nuevo_miembro(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user.is_bot or user.id in ADMIN_IDS:
         return
     if not (antes in ("left", "kicked") and despues == "member"):
+        return
+    if await procesar_entrada_acceso(context, cm, canal, user):
         return
 
     nombre = user.full_name
@@ -1467,6 +2015,11 @@ async def nuevo_miembro(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------- Temporizador: recordatorios y expulsión ----------
 async def revisar(context: ContextTypes.DEFAULT_TYPE):
+    run(
+        "UPDATE enlaces_acceso SET estado = 'expirado', invite_link = NULL "
+        "WHERE estado = 'pendiente' AND vence <= ?",
+        (iso(ahora()),),
+    )
     filas = run(
         SQL_MEMB.replace("LEFT JOIN", "JOIN")
         + "WHERE m.estado = 'activo' AND c.activo = 1",
@@ -1495,7 +2048,8 @@ async def revisar(context: ContextTypes.DEFAULT_TYPE):
                     await context.bot.send_message(
                         uid,
                         f"Tu membresía de {canal} venció y fuiste retirado. "
-                        "Contacta al administrador o canjea una llave nueva con /canjear.",
+                        "Usa /pago para enviar tu comprobante o contacta al administrador. "
+                        "Si te dio una llave manual, puedes usar /canjear.",
                     )
                 except TelegramError:
                     pass
@@ -1560,6 +2114,7 @@ def main():
         app.add_handler(CommandHandler(nombre, fn))
     app.add_handler(CallbackQueryHandler(llave_boton, pattern=r"^llave:"))
     app.add_handler(CallbackQueryHandler(enlace_boton, pattern=r"^enl:"))
+    app.add_handler(CallbackQueryHandler(acceso_pendiente_boton, pattern=r"^acc:\d+$"))
     app.add_handler(CallbackQueryHandler(importar_boton, pattern=r"^imp:"))
     app.add_handler(
         MessageHandler(filters.Document.ALL & filters.CaptionRegex(r"^/importar"), importar)
